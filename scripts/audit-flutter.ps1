@@ -106,6 +106,106 @@ function Add-Finding {
     })
 }
 
+# Dart source with comments and string contents removed; code inside ${...} stays. One output line per input line.
+function Get-DartCode {
+    param([string[]]$Source)
+    $Sp = 0
+    $InComment = $false
+    $Quote = @{ 0 = "" }
+    $IsRaw = @{}
+    $Braces = @{}
+    foreach ($Text in $Source) {
+        if ($Sp -eq 0 -and -not $InComment -and $Text.IndexOfAny([char[]]"'`"/") -lt 0) { $Text; continue }
+        $Out = [System.Text.StringBuilder]::new()
+        $n = $Text.Length
+        $i = 0
+        while ($i -lt $n) {
+            $c = [string]$Text[$i]
+            $Two = $Text.Substring($i, [Math]::Min(2, $n - $i))
+            $q = $Quote[$Sp]
+            if ($InComment) {
+                if ($Two -ceq "*/") { $InComment = $false; $i += 2 } else { $i++ }
+            } elseif ($q -ceq "") {
+                if ($Two -ceq "//") { break }
+                if ($Two -ceq "/*") { $InComment = $true; $i += 2; continue }
+                if ($c -ceq '"' -or $c -ceq "'") {
+                    $q = if ($Text.Substring($i, [Math]::Min(3, $n - $i)) -ceq ($c * 3)) { $c * 3 } else { $c }
+                    $Sp++
+                    $Quote[$Sp] = $q
+                    $IsRaw[$Sp] = $Text.Substring(0, $i) -cmatch '(?:^|[^A-Za-z0-9_$])r$'
+                    $null = $Out.Append($q)
+                    $i += $q.Length
+                    continue
+                }
+                $null = $Out.Append($c)
+                $i++
+                if ($Sp -gt 0 -and $c -ceq "{") { $Braces[$Sp]++ }
+                if ($Sp -gt 0 -and $c -ceq "}") { $Braces[$Sp]--; if ($Braces[$Sp] -lt 0) { $Sp-- } }
+            } elseif (-not $IsRaw[$Sp] -and $c -ceq "\") {
+                $i += 2
+            } elseif (-not $IsRaw[$Sp] -and $Two -ceq '${') {
+                $Sp++
+                $Quote[$Sp] = ""
+                $Braces[$Sp] = 0
+                $null = $Out.Append('${')
+                $i += 2
+            } elseif ($Text.Substring($i, [Math]::Min($q.Length, $n - $i)) -ceq $q) {
+                $null = $Out.Append($q)
+                $i += $q.Length
+                $Sp--
+            } else {
+                $i++
+            }
+        }
+        if ($Quote[$Sp].Length -eq 1) { $Sp-- }
+        $Out.ToString()
+    }
+}
+
+# Splits "if (COND) REST" (first if on the line); an unclosed condition runs to the line end. $null when there is no if.
+function Split-If {
+    param([string]$Text)
+    $m = [regex]::Match($Text, "(?:^|[^A-Za-z0-9_])if\s*\((.*)$")
+    if (-not $m.Success) { return $null }
+    $Body = $m.Groups[1].Value
+    $Pd = 0
+    for ($c = 0; $c -lt $Body.Length; $c++) {
+        if ($Body[$c] -eq '(') { $Pd++ }
+        if ($Body[$c] -eq ')') { $Pd-- }
+        if ($Pd -lt 0) { return @{ Cond = $Body.Substring(0, $c); Rest = $Body.Substring($c + 1) } }
+    }
+    return @{ Cond = $Body; Rest = "" }
+}
+
+# Does $Cond having the value $Value prove that "mounted" is true?
+function Test-ImpliesMounted {
+    param([string]$Cond, [bool]$Value)
+    $Cond = $Cond.Trim()
+    foreach ($Op in "||", "&&") {
+        $Parts = @()
+        $Start = 0
+        $Pd = 0
+        for ($c = 0; $c -lt $Cond.Length; $c++) {
+            if ("([{".IndexOf($Cond[$c]) -ge 0) { $Pd++ }
+            if (")]}".IndexOf($Cond[$c]) -ge 0) { $Pd-- }
+            if ($Pd -eq 0 -and $c + 1 -lt $Cond.Length -and $Cond.Substring($c, 2) -ceq $Op) {
+                $Parts += $Cond.Substring($Start, $c - $Start)
+                $Start = $c + 2
+                $c++
+            }
+        }
+        if ($Start -eq 0) { continue }
+        $Parts += $Cond.Substring($Start)
+        $Proving = @($Parts | Where-Object { Test-ImpliesMounted $_ $Value }).Count
+        # "a || b" being true (or "a && b" being false) proves it only when every part does; otherwise one part is enough
+        if (($Op -ceq "||") -eq $Value) { return $Proving -eq $Parts.Count }
+        return $Proving -gt 0
+    }
+    if ($Cond.StartsWith("!")) { return Test-ImpliesMounted $Cond.Substring(1) (-not $Value) }
+    if ($Cond.Length -ge 2 -and $Cond.StartsWith("(") -and $Cond.EndsWith(")")) { return Test-ImpliesMounted $Cond.Substring(1, $Cond.Length - 2) $Value }
+    return $Value -and $Cond -cmatch '^([A-Za-z_$][A-Za-z0-9_$]*[?!]?\.)*mounted(\s*==\s*true)?$'
+}
+
 # 1. Scan Dart Files for Traps
 $DartFiles = [System.IO.FileInfo[]]@(Get-ChildItem -Path $ResolvedPath -Filter "*.dart" -Recurse -File | Where-Object {
     $Rel = $_.FullName.Substring($ResolvedPath.Length).TrimStart("\", "/")
@@ -120,7 +220,10 @@ $DartKeys = [string[]]@($DartFiles | ForEach-Object { $_.FullName.Substring($Res
 
 foreach ($FileItem in $DartFiles) {
     $Content = Get-Content $FileItem.FullName -Raw -Encoding UTF8
-    $Lines = $Content -split "\r?\n"
+    # $RawLines: the source as written, for the ignore comments; $Lines: code only, for every rule
+    $RawLines = @($Content -split "\r?\n")
+    $Lines = @(Get-DartCode $RawLines)
+    $Content = $Lines -join "`n"
     $TotalLines = $Lines.Length
 
     # Brace depth before/after every line (comment-only lines ignored); shared by K01 and the W pass
@@ -129,7 +232,7 @@ foreach ($FileItem in $DartFiles) {
     $CurD = 0
     for ($q = 0; $q -lt $TotalLines; $q++) {
         $DepthBefore[$q] = $CurD
-        if ($Lines[$q] -notmatch "^\s*//") {
+        if ($Lines[$q] -cnotmatch "^\s*//") {
             $CurD += ($Lines[$q].Split('{').Count - 1) - ($Lines[$q].Split('}').Count - 1)
         }
         $DepthAfter[$q] = $CurD
@@ -139,8 +242,8 @@ foreach ($FileItem in $DartFiles) {
     $IsSuppressed = {
         param($LineNum, $Trap)
         if ($LineNum -gt 1) {
-            $Prev = $Lines[$LineNum - 2]
-            if ($Prev -match "//\s*flutter-ultimate:ignore\s+$Trap") { return $true }
+            $Prev = $RawLines[$LineNum - 2]
+            if ($Prev -cmatch "//\s*flutter-ultimate:ignore\s+$Trap") { return $true }
         }
         return $false
     }
@@ -148,15 +251,15 @@ foreach ($FileItem in $DartFiles) {
     # -RespectIgnore: the analyzer's "// ignore: use_build_context_synchronously" on the line above the reported
     # line, or on any line of the reported statement (up to the first line ending in ";", at most 20 lines).
     $ReLintIgnore = "//\s*ignore:(?:.*[^A-Za-z0-9_])?use_build_context_synchronously(?:[^A-Za-z0-9_]|$)"
-    $FileLintIgnored = $RespectIgnore -and @($Lines | Where-Object { $_ -cmatch "//\s*ignore_for_file:(?:.*[^A-Za-z0-9_])?use_build_context_synchronously(?:[^A-Za-z0-9_]|$)" }).Count -gt 0
+    $FileLintIgnored = $RespectIgnore -and @($RawLines | Where-Object { $_ -cmatch "//\s*ignore_for_file:(?:.*[^A-Za-z0-9_])?use_build_context_synchronously(?:[^A-Za-z0-9_]|$)" }).Count -gt 0
     $IsLintIgnored = {
         param($LineNum)
         if (-not $RespectIgnore) { return $false }
         if ($FileLintIgnored) { return $true }
-        if ($LineNum -gt 1 -and $Lines[$LineNum - 2] -cmatch $ReLintIgnore) { return $true }
+        if ($LineNum -gt 1 -and $RawLines[$LineNum - 2] -cmatch $ReLintIgnore) { return $true }
         for ($k = $LineNum - 1; $k -lt $TotalLines -and $k -lt $LineNum + 19; $k++) {
-            if ($Lines[$k] -cmatch $ReLintIgnore) { return $true }
-            if ($Lines[$k] -match ";\s*(?://.*)?$") { break }
+            if ($RawLines[$k] -cmatch $ReLintIgnore) { return $true }
+            if ($RawLines[$k] -cmatch ";\s*(?://.*)?$") { break }
         }
         return $false
     }
@@ -169,12 +272,12 @@ foreach ($FileItem in $DartFiles) {
         $LineNum = $i + 1
 
         # Skip pure single-line comment lines for code analysis
-        if ($Line -match "^\s*//") {
+        if ($Line -cmatch "^\s*//") {
             continue
         }
 
         # Track entry and exit of build or paint methods
-        if ($Line -match "\bWidget\s+build\s*\(|\bvoid\s+paint\s*\(") {
+        if ($Line -cmatch "\bWidget\s+build\s*\(|\bvoid\s+paint\s*\(") {
             $InBuildOrPaint = $true
             $BraceDepth = 0
         }
@@ -189,14 +292,14 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # K01: Unprotected BuildContext usage across async gap
-        if ($Line -match "(?:^|[^A-Za-z0-9_.])await\s+" -and $Line -notmatch "=>.*(?:^|[^A-Za-z0-9_.])await\s") {
+        if ($Line -cmatch "(?:^|[^A-Za-z0-9_.])await\s+" -and $Line -cnotmatch "=>.*(?:^|[^A-Za-z0-9_.])await\s") {
             # Enclosing function body = nearest preceding block opener that is not control flow
             # and sits shallower than the await. The scan stops where that body closes.
             $AwaitDepth = $DepthBefore[$i]
             $BodyDepth = -1
             for ($h = $i; $h -ge 0; $h--) {
                 if ($DepthAfter[$h] -gt $DepthBefore[$h] -and $DepthBefore[$h] -lt $AwaitDepth) {
-                    if ($Lines[$h] -notmatch "^\s*(?:if|else|for|while|do|switch|try|catch|finally|case|default|\})(?:[^A-Za-z0-9_]|$)") {
+                    if ($Lines[$h] -cnotmatch "^\s*(?:if|else|for|while|do|switch|try|catch|finally|case|default|\})(?:[^A-Za-z0-9_]|$)") {
                         $BodyDepth = $DepthBefore[$h] + 1
                         break
                     }
@@ -225,14 +328,16 @@ foreach ($FileItem in $DartFiles) {
                 if ($Ch -eq ')') { $Pd-- }
                 if ($Pd -lt 0 -or ($Ch -eq ';' -and $Pd -eq 0)) { $AwaitTail = $AfterAwait.Substring($c + 1); break }
             }
-            if ($AwaitTail -match "\S") { $ScanFrom = $i }
+            if ($AwaitTail -cmatch "\S") { $ScanFrom = $i }
 
-            $InMountedIf = $false
-            $MountedIfDepth = 0
+            # Depth of the block that holds the await, also when that block opens on the await line: "if (x) { await y(); }"
+            $BlockDepth = $AwaitDepth
+            if ($Paren -le 0) { $BlockDepth = $DepthAfter[$i] - ($AwaitTail.Split('{').Count - 1) + ($AwaitTail.Split('}').Count - 1) }
+
+            $SafeDepth = -1   # code at this depth or deeper is protected by a guard in a nested block; -1 = none
             $PendingNegMountedGuard = $false
             $PendingNegDepth = 0
-            $Guarded = $false
-            $MinBefore = $AwaitDepth
+            $MinBefore = $BlockDepth
 
             for ($j = $ScanFrom; $j -lt $TotalLines; $j++) {
                 $FLine = $Lines[$j]
@@ -240,69 +345,76 @@ foreach ($FileItem in $DartFiles) {
                 $FLineNum = $j + 1
                 $FBefore = $DepthBefore[$j]
                 $FAfter = $DepthAfter[$j]
+                if ($j -eq $i) { $FBefore = $BlockDepth }
 
                 if ($FBefore -lt $BodyDepth) { break }
-                if ($FLine -match "^\s*//") { continue }
+                if ($FLine -cmatch "^\s*//") { continue }
                 # Leaving the block that holds the await into its "else" / "else if" sibling: that branch never
                 # runs after this await. Handles both "} else {" on one line and "else {" on its own line.
                 # The closed block must contain the await and must not have been left since the await.
                 $ClosedDepth = -1
-                if ($FLine -match "(?:^|[^A-Za-z0-9_])else(?:[^A-Za-z0-9_]|$)" -and $FLine.Contains("{")) {
-                    $ClosedDepth = if ($FLine -match "^\s*\}") { $FBefore } else { $FBefore + 1 }
+                if ($FLine -cmatch "(?:^|[^A-Za-z0-9_])else(?:[^A-Za-z0-9_]|$)" -and $FLine.Contains("{")) {
+                    $ClosedDepth = if ($FLine -cmatch "^\s*\}") { $FBefore } else { $FBefore + 1 }
                 }
-                if ($ClosedDepth -gt 0 -and $ClosedDepth -le $AwaitDepth -and $MinBefore -ge $ClosedDepth) {
-                    $ElseTarget = $FAfter - 1
+                if ($ClosedDepth -gt 0 -and $ClosedDepth -le $BlockDepth -and $MinBefore -ge $ClosedDepth) {
+                    # "} else { return; }" closes the branch on this line: nothing more to skip
+                    if ($FAfter -lt $ClosedDepth) { continue }
                     for ($e = $j + 1; $e -lt $TotalLines; $e++) {
-                        if ($DepthAfter[$e] -le $ElseTarget) { $j = $e; break }
+                        if ($DepthAfter[$e] -lt $ClosedDepth) { $j = $e; break }
                     }
                     continue
                 }
-                if ($FLine -notmatch "^\s*$" -and $FBefore -lt $MinBefore) { $MinBefore = $FBefore }
+                # "} else {" and "} catch (e) {" leave the previous block even though the depth is the same before and after
+                $FLow = if ($FLine -cmatch "^\s*\}") { $FBefore - 1 } else { $FBefore }
+                if ($FLine -cmatch "\S" -and $FLow -lt $MinBefore) { $MinBefore = $FLow }
+                if ($FLow -lt $SafeDepth) { $SafeDepth = -1 }
+                if ($PendingNegMountedGuard -and $FLow -lt $PendingNegDepth) { $PendingNegMountedGuard = $false }
 
-                if ($InMountedIf -and $FBefore -lt $MountedIfDepth) { $InMountedIf = $false }
-                if ($PendingNegMountedGuard -and $FBefore -lt $PendingNegDepth) { $PendingNegMountedGuard = $false }
-
-                if ($FLine -match "if\s*\(.*!\s*(?:context\.)?mounted.*\)\s*(\{\s*)?(return|throw)") {
-                    $Guarded = $true
-                    break
-                }
-
-                if ($FLine -match "if\s*\(.*!\s*(?:context\.)?mounted.*\)\s*\{" -and $FAfter -gt $FBefore) {
-                    $PendingNegMountedGuard = $true
-                    $PendingNegDepth = $FAfter
-                } elseif ($PendingNegMountedGuard -and $FLine -match "(?:^|[^A-Za-z0-9_])(?:return|throw)(?:[^A-Za-z0-9_]|$)") {
-                    $Guarded = $true
-                    break
-                }
-
+                # Early exit when not mounted: "if (!mounted) return;", "if (!context.mounted) { return; }" or a multi-line block.
+                # In a block that holds the await it covers everything after the await, in a nested block only that block.
+                $GuardDepth = -1
                 $LineGuarded = $false
-                if ($FLine -match "if\s*\((?:.*[^A-Za-z0-9_.!])?(?:context\.)?mounted(?:[^A-Za-z0-9_]|$)") {
-                    $LineGuarded = $true
-                    if ($FAfter -gt $FBefore) {
-                        $InMountedIf = $true
-                        $MountedIfDepth = $FAfter
+                $If = if ($FLine.Contains("mounted")) { Split-If $FLine } else { $null }
+                if ($If) {
+                    if (Test-ImpliesMounted $If.Cond $false) {
+                        if ($If.Rest -cmatch "^\s*(?:\{\s*)?(?:return|throw)(?:[^A-Za-z0-9_]|$)") {
+                            $GuardDepth = $FLow
+                        } elseif ($FAfter -gt $FLow) {
+                            $PendingNegMountedGuard = $true
+                            $PendingNegDepth = $FAfter
+                        }
+                    } elseif (Test-ImpliesMounted $If.Cond $true) {
+                        $LineGuarded = $true
+                        if ($FAfter -gt $FLow -and $SafeDepth -lt 0) { $SafeDepth = $FAfter }
                     }
+                } elseif ($PendingNegMountedGuard -and $FLine -cmatch "(?:^|[^A-Za-z0-9_])(?:return|throw)(?:[^A-Za-z0-9_]|$)") {
+                    $GuardDepth = $PendingNegDepth - 1
+                }
+                if ($GuardDepth -ge 0) {
+                    if ($GuardDepth -le $MinBefore) { break }
+                    if ($SafeDepth -lt 0) { $SafeDepth = $GuardDepth }
+                    continue
                 }
 
                 $DangerOp = ""
-                if ($FLine -match "(?:^|[^A-Za-z0-9_.])setState\s*\(") {
+                if ($FLine -cmatch "(?:^|[^A-Za-z0-9_.])setState\s*\(") {
                     $DangerOp = "setState()"
-                } elseif ($FLine -match "Navigator\.[A-Za-z_][A-Za-z0-9_]*(?:<[^>]*>)?\s*\(") {
+                } elseif ($FLine -cmatch "Navigator\.[A-Za-z_][A-Za-z0-9_]*(?:<[^>]*>)?\s*\(") {
                     $DangerOp = "Navigator"
-                } elseif ($FLine -match "(?:showDialog|showModalBottomSheet|showBottomSheet|showMenu|showDatePicker|showTimePicker)(?:<[^>]*>)?\s*\(") {
+                } elseif ($FLine -cmatch "(?:showDialog|showModalBottomSheet|showBottomSheet|showMenu|showDatePicker|showTimePicker)(?:<[^>]*>)?\s*\(") {
                     $DangerOp = "Dialog"
-                } elseif ($FLine -match "(?:ScaffoldMessenger\.of|Theme\.of|MediaQuery\.of)\s*\(\s*context") {
+                } elseif ($FLine -cmatch "(?:ScaffoldMessenger\.of|Theme\.of|MediaQuery\.of)\s*\(\s*context") {
                     $DangerOp = "Context theme/messenger lookup"
-                } elseif ($FLine -match "(?:^|[^A-Za-z0-9_.])context\.(?:read|watch|select|push|pop|go)[A-Za-z0-9_]*\s*[<(]") {
+                } elseif ($FLine -cmatch "(?:^|[^A-Za-z0-9_.])context\.(?:read|watch|select|push|pop|go)[A-Za-z0-9_]*\s*[<(]") {
                     $DangerOp = "context extension method"
                 }
 
-                if ($DangerOp -ne "" -and -not $Guarded -and -not $InMountedIf -and -not $LineGuarded) {
+                if ($DangerOp -ne "" -and $SafeDepth -lt 0 -and -not $LineGuarded) {
                     if (-not (& $IsSuppressed $FLineNum "K01") -and -not (& $IsLintIgnored $FLineNum)) {
                         Add-Finding -File $FileItem.FullName -Line $FLineNum -Severity "CRITICAL" -TrapId "K01" `
                             -Message "BuildContext ($DangerOp) used after an await in the same function with no mounted guard in between (static heuristic: scans this function body only)."
+                        break
                     }
-                    break
                 }
 
                 if ($FAfter -lt $BodyDepth) { break }
@@ -310,7 +422,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P03: Helper _buildX() methods instead of dedicated StatelessWidget
-        if ($Line -match "^\s*Widget\s+(_build\w+)\s*\(") {
+        if ($Line -cmatch "^\s*Widget\s+(_build\w+)\s*\(") {
             $MethodName = $Matches[1]
             if (-not (& $IsSuppressed $LineNum "P03")) {
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "LOW" -TrapId "P03" `
@@ -319,7 +431,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P32: Instantiating Paint/Path inside build or paint method
-        if ($InBuildOrPaint -and $Line -match "\b(?:final|var|\bPaint|\bPath)\s+\w+\s*=\s*(?:new\s+)?(Paint|Path)\s*\(\s*\)") {
+        if ($InBuildOrPaint -and $Line -cmatch "\b(?:final|var|\bPaint|\bPath)\s+\w+\s*=\s*(?:new\s+)?(Paint|Path)\s*\(\s*\)") {
             if (-not (& $IsSuppressed $LineNum "P32")) {
                 $Type = $Matches[1]
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "HIGH" -TrapId "P32" `
@@ -328,7 +440,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P07: Unfiltered MediaQuery.of() instead of MediaQuery.sizeOf()
-        if ($Line -match "\bMediaQuery\.of\s*\(\s*context\s*\)\.(size|padding|viewInsets|orientation|devicePixelRatio)\b") {
+        if ($Line -cmatch "\bMediaQuery\.of\s*\(\s*context\s*\)\.(size|padding|viewInsets|orientation|devicePixelRatio)\b") {
             if (-not (& $IsSuppressed $LineNum "P07")) {
                 $Method = $Matches[1]
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "HIGH" -TrapId "P07" `
@@ -337,7 +449,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P12: Eager Future/Stream instantiation inside build()
-        if ($InBuildOrPaint -and $Line -match "\b(?:future|stream)\s*:\s*[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\s*\(") {
+        if ($InBuildOrPaint -and $Line -cmatch "\b(?:future|stream)\s*:\s*[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\s*\(") {
             if (-not (& $IsSuppressed $LineNum "P12")) {
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "HIGH" -TrapId "P12" `
                     -Message "Eager asynchronous call inside builder resets on every rebuild. Cache Future/Stream in initState or state holder."
@@ -345,7 +457,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P19: Nested shrinkWrap: true inside scrollables
-        if ($Line -match "(?:^|[^A-Za-z0-9_])shrinkWrap\s*:\s*true\b") {
+        if ($Line -cmatch "(?:^|[^A-Za-z0-9_])shrinkWrap\s*:\s*true\b") {
             if (-not (& $IsSuppressed $LineNum "P19")) {
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "HIGH" -TrapId "P19" `
                     -Message "shrinkWrap: true triggers expensive layout passes when nested in scrollables. Consider CustomScrollView with Slivers for unbounded lists."
@@ -353,7 +465,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P21: Quadratic Multi-Pass Layout with IntrinsicHeight / IntrinsicWidth
-        if ($Line -match "(?:^|[^A-Za-z0-9_])Intrinsic(Height|Width)\s*\(") {
+        if ($Line -cmatch "(?:^|[^A-Za-z0-9_])Intrinsic(Height|Width)\s*\(") {
             $Dimension = $Matches[1]
             if (-not (& $IsSuppressed $LineNum "P21")) {
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "HIGH" -TrapId "P21" `
@@ -362,15 +474,15 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P26: Opacity widget (word boundary to avoid AnimatedOpacity or SliverOpacity; skip literal 0.0/1.0)
-        if ($Line -match "(?:^|[^A-Za-z0-9_])Opacity\s*\(") {
+        if ($Line -cmatch "(?:^|[^A-Za-z0-9_])Opacity\s*\(") {
             $IsNoopOpacity = $false
             for ($k = $i; $k -lt [Math]::Min($i + 6, $TotalLines); $k++) {
                 $KLine = $Lines[$k]
-                if ($KLine -match "opacity\s*:\s*(?:0(?:\.0+)?|1(?:\.0+)?)\s*(?:,|$|\))") {
+                if ($KLine -cmatch "opacity\s*:\s*(?:0(?:\.0+)?|1(?:\.0+)?)\s*(?:,|$|\))") {
                     $IsNoopOpacity = $true
                     break
                 }
-                if ($k -gt $i -and $KLine -match "\)\s*[,;]?$") {
+                if ($k -gt $i -and $KLine -cmatch "\)\s*[,;]?$") {
                     break
                 }
             }
@@ -382,7 +494,7 @@ foreach ($FileItem in $DartFiles) {
         }
 
         # P27: ClipRRect creating offscreen saveLayer
-        if ($Line -match "(?:^|[^A-Za-z0-9_])ClipRRect\s*\(") {
+        if ($Line -cmatch "(?:^|[^A-Za-z0-9_])ClipRRect\s*\(") {
             if (-not (& $IsSuppressed $LineNum "P27")) {
                 Add-Finding -File $FileItem.FullName -Line $LineNum -Severity "LOW" -TrapId "P27" `
                     -Message "ClipRRect introduces clipping overhead. Prefer BoxDecoration(borderRadius: ...) where clipping child content is not required."
@@ -391,7 +503,8 @@ foreach ($FileItem in $DartFiles) {
     }
 
     # W01, W03, W06, W14: Disposal pairing checks scoped to State / ConsumerState classes & their dispose() methods
-    if ($Content -match "class\s+\w+\s+extends\s+(?:State|ConsumerState)<") {
+    $ReStateClass = "class\s+[A-Za-z0-9_]+\s*(?:<[^{]*>)?\s+extends\s+(?:State|ConsumerState)<"
+    if ($Content -cmatch $ReStateClass) {
         $Controllers = @(
             "TextEditingController",
             "AnimationController",
@@ -407,11 +520,18 @@ foreach ($FileItem in $DartFiles) {
 
         for ($s = 0; $s -lt $TotalLines; $s++) {
             $SLine = $Lines[$s]
-            if ($SLine -match "class\s+([A-Za-z0-9_]+)\s+extends\s+(?:State|ConsumerState)<") {
+            if ($SLine -cnotmatch "(?:^|[^A-Za-z0-9_])class\s") { continue }
+            # The class header may wrap, so read it up to its "{"
+            $ClassHeader = ""
+            for ($h = $s; $h -lt $TotalLines; $h++) {
+                $ClassHeader += $Lines[$h] + " "
+                if ($Lines[$h] -cmatch "[{;]") { break }
+            }
+            if ($ClassHeader -cmatch $ReStateClass) {
                 $StateClassStart = $s
                 $StateClassEnd = $TotalLines - 1
                 $ClassBase = $DepthBefore[$s]
-                for ($k = $s + 1; $k -lt $TotalLines; $k++) {
+                for ($k = $h + 1; $k -lt $TotalLines; $k++) {
                     if ($DepthAfter[$k] -le $ClassBase) { $StateClassEnd = $k; break }
                 }
 
@@ -422,9 +542,9 @@ foreach ($FileItem in $DartFiles) {
                 $CurMethod = ""
                 for ($m = $StateClassStart + 1; $m -le $StateClassEnd; $m++) {
                     $MLine = $Lines[$m]
-                    if ($MLine -match "^\s*//") { continue }
+                    if ($MLine -cmatch "^\s*//") { continue }
                     if ($DepthBefore[$m] -eq ($ClassBase + 1)) {
-                        if ($MLine -match "([A-Za-z_][A-Za-z0-9_]*)\s*\(") { $CurMethod = $Matches[1] }
+                        if ($MLine -cmatch "([A-Za-z_][A-Za-z0-9_]*)\s*\(") { $CurMethod = $Matches[1] }
                         foreach ($fm in [regex]::Matches($MLine, "([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)")) { $FieldDecls[$fm.Groups[1].Value] = $true }
                     }
                     if ($CurMethod -eq "dispose") {
@@ -473,11 +593,11 @@ foreach ($FileItem in $DartFiles) {
                 for ($m = $StateClassStart + 1; $m -le $StateClassEnd; $m++) {
                     $MLine = $Lines[$m]
                     $MLineNum = $m + 1
-                    if ($MLine -match "^\s*//") { continue }
+                    if ($MLine -cmatch "^\s*//") { continue }
                     $AtFieldLevel = ($DepthBefore[$m] -eq ($ClassBase + 1))
 
                     foreach ($ctrl in $Controllers) {
-                        if ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*(?:new\s+)?$ctrl(?:$|[^A-Za-z0-9_])") {
+                        if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*(?:new\s+)?$ctrl(?:$|[^A-Za-z0-9_])") {
                             $VarName = $Matches[1]
                             if ($VarName -and $VarName -ne "new" -and (& $StateOwned $VarName $AtFieldLevel)) {
                                 $Where = @(& $ReleasedWhere $VarName "dispose")
@@ -490,7 +610,7 @@ foreach ($FileItem in $DartFiles) {
                         }
                     }
 
-                    if ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*(?:new\s+)?StreamController(?:$|[^A-Za-z0-9_])") {
+                    if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*(?:new\s+)?StreamController(?:$|[^A-Za-z0-9_])") {
                         $VarName = $Matches[1]
                         if ($VarName -and $VarName -ne "new" -and (& $StateOwned $VarName $AtFieldLevel)) {
                             $Where = @(& $ReleasedWhere $VarName "close")
@@ -502,7 +622,7 @@ foreach ($FileItem in $DartFiles) {
                         }
                     }
 
-                    if ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=[^;\n]*\.listen\s*\(") {
+                    if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=[^;\n]*\.listen\s*\(") {
                         $VarName = $Matches[1]
                         if ($VarName -and (& $StateOwned $VarName $AtFieldLevel)) {
                             $Where = @(& $ReleasedWhere $VarName "cancel")
@@ -514,7 +634,7 @@ foreach ($FileItem in $DartFiles) {
                         }
                     }
 
-                    if ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*Timer(?:\.periodic)?\s*\(") {
+                    if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*Timer(?:\.periodic)?\s*\(") {
                         $VarName = $Matches[1]
                         if ($VarName -and (& $StateOwned $VarName $AtFieldLevel)) {
                             $Where = @(& $ReleasedWhere $VarName "cancel")
@@ -527,18 +647,13 @@ foreach ($FileItem in $DartFiles) {
                     }
                 }
 
-                # W21: SingleTickerProviderStateMixin vends exactly one Ticker. The class header may wrap, so read it up to its "{".
-                $ClassHeader = ""
-                for ($h = $StateClassStart; $h -le $StateClassEnd; $h++) {
-                    $ClassHeader += $Lines[$h] + " "
-                    if ($Lines[$h] -match "\{") { break }
-                }
-                if ($ClassHeader -match "(?:^|[^A-Za-z0-9_])SingleTickerProviderStateMixin(?:$|[^A-Za-z0-9_])") {
+                # W21: SingleTickerProviderStateMixin vends exactly one Ticker.
+                if ($ClassHeader -cmatch "(?:^|[^A-Za-z0-9_])SingleTickerProviderStateMixin(?:$|[^A-Za-z0-9_])") {
                     $VsyncLines = @()
                     for ($m = $StateClassStart + 1; $m -le $StateClassEnd; $m++) {
                         $MLine = $Lines[$m]
-                        if ($MLine -match "^\s*//") { continue }
-                        if ($MLine -match "(?:^|[^A-Za-z0-9_])vsync:\s*this(?:$|[^A-Za-z0-9_])") { $VsyncLines += ($m + 1) }
+                        if ($MLine -cmatch "^\s*//") { continue }
+                        if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])vsync:\s*this(?:$|[^A-Za-z0-9_])") { $VsyncLines += ($m + 1) }
                     }
                     if ($VsyncLines.Count -ge 2) {
                         $SecondVsync = $VsyncLines[1]
@@ -553,7 +668,7 @@ foreach ($FileItem in $DartFiles) {
                 $DdcStart = -1
                 $DdcEnd = -1
                 for ($m = $StateClassStart + 1; $m -le $StateClassEnd; $m++) {
-                    if ($DepthBefore[$m] -eq ($ClassBase + 1) -and $Lines[$m] -match "(?:^|[^A-Za-z0-9_])didChangeDependencies\s*\(") {
+                    if ($DepthBefore[$m] -eq ($ClassBase + 1) -and $Lines[$m] -cmatch "(?:^|[^A-Za-z0-9_])didChangeDependencies\s*\(") {
                         $DdcStart = $m
                         $DdcEnd = $StateClassEnd
                         for ($k = $m; $k -le $StateClassEnd; $k++) {
@@ -565,31 +680,31 @@ foreach ($FileItem in $DartFiles) {
                 if ($DdcStart -ge 0) {
                     $DdcBodyLines = @()
                     for ($m = $DdcStart; $m -le $DdcEnd; $m++) {
-                        if ($Lines[$m] -match "^\s*//") { continue }
+                        if ($Lines[$m] -cmatch "^\s*//") { continue }
                         $DdcBodyLines += $Lines[$m]
                     }
                     $DdcBody = ($DdcBodyLines -join "`n")
                     # A run-once guard (if (!_done) { _done = true; ... } or if (_first) { _first = false; ... }) makes the method body execute once.
                     $DdcOnce = $false
-                    if ($DdcBody -match "if\s*\(\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)") {
+                    if ($DdcBody -cmatch "if\s*\(\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)") {
                         $Flag = $Matches[1]
-                        if ($DdcBody -match "(?:^|[^A-Za-z0-9_])$Flag\s*=\s*true") { $DdcOnce = $true }
+                        if ($DdcBody -cmatch "(?:^|[^A-Za-z0-9_])$Flag\s*=\s*true") { $DdcOnce = $true }
                     }
-                    if ($DdcBody -match "if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)") {
+                    if ($DdcBody -cmatch "if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)") {
                         $Flag = $Matches[1]
-                        if ($DdcBody -match "(?:^|[^A-Za-z0-9_])$Flag\s*=\s*false") { $DdcOnce = $true }
+                        if ($DdcBody -cmatch "(?:^|[^A-Za-z0-9_])$Flag\s*=\s*false") { $DdcOnce = $true }
                     }
                     if ($DdcOnce) { $DdcEnd = $DdcStart - 1 }
                     for ($m = $DdcStart; $m -le $DdcEnd; $m++) {
                         $MLine = $Lines[$m]
                         $MLineNum = $m + 1
-                        if ($MLine -match "^\s*//") { continue }
-                        if ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=[^;\n]*\.listen\s*\(") {
+                        if ($MLine -cmatch "^\s*//") { continue }
+                        if ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]+)\s*=[^;\n]*\.listen\s*\(") {
                             $VarName = $Matches[1]
                             if ($VarName -and (& $StateOwned $VarName $false)) {
                                 $ReCancel = "(?:^|[^A-Za-z0-9_])" + [regex]::Escape($VarName) + "(?:\?\.|!\.|\.)cancel\s*\("
                                 $ReNull = "(?:^|[^A-Za-z0-9_])" + [regex]::Escape($VarName) + "\s*[!=]=\s*null|null\s*[!=]=\s*" + [regex]::Escape($VarName) + "(?:$|[^A-Za-z0-9_])"
-                                if (-not ($DdcBody -match $ReCancel) -and -not ($DdcBody -match $ReNull)) {
+                                if (-not ($DdcBody -cmatch $ReCancel) -and -not ($DdcBody -cmatch $ReNull)) {
                                     if (-not (& $IsSuppressed $MLineNum "W05")) {
                                         Add-Finding -File $FileItem.FullName -Line $MLineNum -Severity "HIGH" -TrapId "W05" `
                                             -Message "Subscription '$VarName' is opened in didChangeDependencies() without cancelling the previous one in the same method; didChangeDependencies() runs again on every dependency change, so the listener is registered repeatedly (static heuristic: cancel first, or use ??= / a null check)."
@@ -597,16 +712,16 @@ foreach ($FileItem in $DartFiles) {
                                 }
                             }
                         }
-                        if ($MLine -match "\)\s*\.addListener\s*\(") {
+                        if ($MLine -cmatch "\)\s*\.addListener\s*\(") {
                             # Receiver is a call result (context.read<T>().addListener, Listenable.merge([...]).addListener): nothing to pair a removeListener() with.
                             if (-not (& $IsSuppressed $MLineNum "W05")) {
                                 Add-Finding -File $FileItem.FullName -Line $MLineNum -Severity "HIGH" -TrapId "W05" `
                                     -Message "addListener() is called on a call result in didChangeDependencies(); the previous listener cannot be removed because the receiver is not kept, and didChangeDependencies() runs again on every dependency change (static heuristic: keep the notifier in a field, remove the old listener, then add)."
                             }
-                        } elseif ($MLine -match "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_.]+)\.addListener\s*\(") {
+                        } elseif ($MLine -cmatch "(?:^|[^A-Za-z0-9_])([A-Za-z0-9_.]+)\.addListener\s*\(") {
                             $Recv = $Matches[1]
                             $ReRemove = "(?:^|[^A-Za-z0-9_])" + [regex]::Escape($Recv) + "\.removeListener\s*\("
-                            if (-not ($DdcBody -match $ReRemove)) {
+                            if (-not ($DdcBody -cmatch $ReRemove)) {
                                 if (-not (& $IsSuppressed $MLineNum "W05")) {
                                     Add-Finding -File $FileItem.FullName -Line $MLineNum -Severity "HIGH" -TrapId "W05" `
                                         -Message "'$Recv.addListener()' is called in didChangeDependencies() without a matching removeListener() in the same method; didChangeDependencies() runs again on every dependency change, so the listener is added repeatedly (static heuristic: remove the previous listener first)."

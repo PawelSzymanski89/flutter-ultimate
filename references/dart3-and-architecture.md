@@ -44,17 +44,44 @@ Future<Result<UserProfile>> getUserProfile(String userId) async {
 Pattern matching transforms complex control flow into declarative, compile-time verified statements.
 
 ```dart
+sealed class OrderStatus {
+  const OrderStatus();
+}
+
+final class Pending extends OrderStatus {
+  const Pending();
+}
+
+final class Processing extends OrderStatus {
+  final int estimatedMinutes;
+  const Processing({required this.estimatedMinutes});
+}
+
+final class Shipped extends OrderStatus {
+  final String trackingNumber;
+  const Shipped({required this.trackingNumber});
+}
+
+final class Delivered extends OrderStatus {
+  const Delivered();
+}
+
+final class Cancelled extends OrderStatus {
+  final String reason;
+  const Cancelled({required this.reason});
+}
+
 // Pattern matching in switch expressions
 String describeStatus(OrderStatus status) => switch (status) {
-  OrderStatus.pending => 'Order received and awaiting processing',
-  OrderStatus.processing(estimatedMinutes: final min) when min > 60 => 
+  Pending() => 'Order received and awaiting processing',
+  Processing(estimatedMinutes: final min) when min > 60 =>
     'Processing in queue (approx ${(min / 60).toStringAsFixed(1)} hrs)',
-  OrderStatus.processing(estimatedMinutes: final min) => 
+  Processing(estimatedMinutes: final min) =>
     'Processing rapidly ($min min remaining)',
-  OrderStatus.shipped(trackingNumber: final track) => 
+  Shipped(trackingNumber: final track) =>
     'In transit. Tracking: $track',
-  OrderStatus.delivered => 'Delivered to customer',
-  OrderStatus.cancelled(reason: final r) => 'Cancelled: $r',
+  Delivered() => 'Delivered to customer',
+  Cancelled(reason: final r) => 'Cancelled: $r',
 };
 
 // Logical & relational patterns

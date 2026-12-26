@@ -124,6 +124,82 @@ if (Test-Path $HookActivate) {
     }
 }
 
+# Signature rule: one block, identical in four files, listing exactly the IDs the scanner prints
+$SignatureBlock = {
+    param($File)
+    $Text = (Get-Content (Join-Path $ProjectRoot $File) -Raw -Encoding UTF8) -replace "`r", ""
+    [regex]::Match($Text, "(?s)<!-- signature-rule:start -->.*?<!-- signature-rule:end -->").Value
+}
+$RuleBlock = & $SignatureBlock "SKILL.md"
+$BlockDiff = @("hooks/mode.md", "commands/audit.md", "commands/review.md" | Where-Object { (& $SignatureBlock $_) -cne $RuleBlock })
+Report-Assert "Signature rule block is identical in SKILL.md, hooks/mode.md and both commands" ($RuleBlock -ne "" -and $BlockDiff.Count -eq 0) "Missing or different: $($BlockDiff -join ' ')"
+$RuleIds = @([regex]::Matches($RuleBlock, '`([A-Z]+-?[0-9]+)`') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join " "
+$ScannerIds = @([regex]::Matches((Get-Content (Join-Path $ProjectRoot "scripts/audit-flutter.ps1") -Raw), '-TrapId "([A-Z0-9-]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join " "
+Report-Assert "Signature rule lists exactly the scanner's rule IDs" ($RuleIds -ne "" -and $RuleIds -ceq $ScannerIds) "Rule: $RuleIds Scanner: $ScannerIds"
+
+$BadYaml = @(Get-ChildItem (Join-Path $ProjectRoot "commands") -Filter "*.md" | ForEach-Object {
+    $Front = [regex]::Match(((Get-Content $_.FullName -Raw -Encoding UTF8) -replace "`r", ""), "(?s)^---\n(.*?)\n---").Groups[1].Value
+    foreach ($FrontLine in $Front -split "\n") { if ($FrontLine -match "^[A-Za-z-]+: [^`"'].*: ") { "$($_.Name): $FrontLine" } }
+})
+Report-Assert "Command frontmatter values containing ': ' are quoted" ($BadYaml.Count -eq 0) ($BadYaml -join "; ")
+
+# Hook events: SubagentStart, UserPromptSubmit (off / on), per-session state, stdin edge cases
+$TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("fu-tests-" + [guid]::NewGuid().ToString("N"))
+$null = New-Item -ItemType Directory -Path $TempRoot
+$SavedConfigDir = $env:CLAUDE_CONFIG_DIR
+$env:CLAUDE_CONFIG_DIR = Join-Path $TempRoot "claude"
+$RunHook = {
+    param($Dir, [string[]]$HookArgs, $Stdin)
+    Push-Location $Dir
+    try { ($Stdin | & node $HookActivate @HookArgs 2>&1) -join "`n" } finally { Pop-Location }
+}
+# The last line of mode.md names the audit command, so a cut output fails here
+$IsMode = { param($Text) $Text -match "^# FLUTTER ULTIMATE MODE ACTIVE" -and $Text -match "/flutter-ultimate:audit" }
+$S1 = '{"session_id":"s-1","source":"compact"}'
+$S2 = '{"session_id":"s-2","source":"startup"}'
+try {
+    $SubText = ""
+    try {
+        $SubOut = (& $RunHook $PositiveDir @("SubagentStart") $S1 | ConvertFrom-Json).hookSpecificOutput
+        if ($SubOut.hookEventName -ceq "SubagentStart") { $SubText = $SubOut.additionalContext }
+    } catch { $SubText = $_.Exception.Message }
+    Report-Assert "SubagentStart in a Flutter project returns the mode as additionalContext" (& $IsMode $SubText) $SubText
+    Report-Assert "SubagentStart outside a Flutter project prints nothing" ((& $RunHook $ProjectRoot @("SubagentStart") $S1) -eq "")
+    $StartOut = & $RunHook $PositiveDir @() $S1
+    Report-Assert 'Hook output has the real plugin path, not ${CLAUDE_PLUGIN_ROOT}' ("$StartOut$SubText".Contains("$ProjectRoot/references/") -and -not "$StartOut$SubText".Contains('${CLAUDE_PLUGIN_ROOT}'))
+    Report-Assert "UserPromptSubmit ignores an ordinary prompt" ((& $RunHook $PositiveDir @("UserPromptSubmit") '{"session_id":"s-1","prompt":"turn flutter-ultimate off"}') -eq "")
+
+    $OffOut = & $RunHook $PositiveDir @("UserPromptSubmit") '{"session_id":"s-1","prompt":"  Flutter-Ultimate OFF\n"}'
+    Report-Assert "'flutter-ultimate off' answers with one line" ($OffOut -match "is off in this session" -and -not $OffOut.Contains("`n")) $OffOut
+    Report-Assert "After off, SessionStart (compact) prints nothing" ((& $RunHook $PositiveDir @() $S1) -eq "")
+    Report-Assert "After off, SubagentStart prints nothing" ((& $RunHook $PositiveDir @("SubagentStart") $S1) -eq "")
+    Report-Assert "After off, another session still gets the mode" (& $IsMode (& $RunHook $PositiveDir @() $S2))
+    Report-Assert "'flutter-ultimate on' prints the mode" (& $IsMode (& $RunHook $PositiveDir @("UserPromptSubmit") '{"session_id":"s-1","prompt":"flutter-ultimate on"}'))
+    Report-Assert "After on, SessionStart prints the mode again" (& $IsMode (& $RunHook $PositiveDir @() $S1))
+
+    $null = & $RunHook $PositiveDir @("UserPromptSubmit") '{"session_id":"../evil","prompt":"flutter-ultimate off"}'
+    Report-Assert "A session_id outside [A-Za-z0-9_-]+ writes no state" (-not (Test-Path (Join-Path $env:CLAUDE_CONFIG_DIR "evil")))
+    Report-Assert "Empty stdin behaves as mode on" (& $IsMode (& $RunHook $PositiveDir @() ""))
+    Report-Assert "Invalid JSON on stdin behaves as mode on" (& $IsMode (& $RunHook $PositiveDir @() "{oops"))
+    Report-Assert "JSON null on stdin behaves as mode on" (& $IsMode (& $RunHook $PositiveDir @() "null"))
+
+    $HangInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $HangInfo.FileName = "node"
+    $HangInfo.Arguments = "`"$HookActivate`""
+    $HangInfo.WorkingDirectory = $PositiveDir
+    $HangInfo.UseShellExecute = $false
+    $HangInfo.RedirectStandardInput = $true
+    $HangInfo.RedirectStandardOutput = $true
+    $HangProc = [System.Diagnostics.Process]::Start($HangInfo)
+    $HangRead = $HangProc.StandardOutput.ReadToEndAsync()
+    $HangExited = $HangProc.WaitForExit(5000)
+    if (-not $HangExited) { $HangProc.Kill() }
+    Report-Assert "Hanging stdin behaves as mode on" (& $IsMode $HangRead.Result)
+    Report-Assert "Hanging stdin is cut off after about 1 s" $HangExited
+} finally {
+    $env:CLAUDE_CONFIG_DIR = $SavedConfigDir
+}
+
 # 2. Test CLI Contract & Error Handling
 Write-Host "`n[2/6] Testing CLI Contract & Error Handling..." -ForegroundColor Cyan
 $AuditPs1 = Join-Path $ProjectRoot "scripts\audit-flutter.ps1"
@@ -294,6 +370,40 @@ $SupStr = ($SupOutput -join "`n").Trim()
 Report-Assert "Suppression fixture returns strict '[]'" ($SupStr -eq "[]") "Output: $SupStr"
 
 # 6. Test Bash <-> PowerShell Cross-Platform JSON Parity
+# Regression fixture: every file is one case; "// expect: <ID>" marks each line the scanner must report, and nothing else may be reported
+$RegressionDir = Join-Path $ProjectRoot "test\fixtures\regressions"
+$RegJson = (& $AuditPs1 -Target $RegressionDir -Json 2>&1) | ConvertFrom-Json
+$RegJson = @($RegJson)
+foreach ($RegFile in Get-ChildItem (Join-Path $RegressionDir "lib") -Filter "*.dart") {
+    $RegLines = @(Get-Content $RegFile.FullName -Encoding UTF8)
+    $Want = @(for ($i = 0; $i -lt $RegLines.Count; $i++) { if ($RegLines[$i] -cmatch "// expect: ([A-Z0-9]+)") { "$($i + 1):$($Matches[1])" } }) -join " "
+    $Got = @($RegJson | Where-Object { ($_.file -replace "\\", "/") -ceq "lib/$($RegFile.Name)" } | Sort-Object { [int]$_.line } | ForEach-Object { "$($_.line):$($_.trapId)" }) -join " "
+    Report-Assert "Regression fixture $($RegFile.Name): exactly the marked lines are reported" ($Want -ceq $Got) "Expected: $Want Got: $Got"
+}
+
+$LockedDir = Join-Path $TempRoot "locked"
+$SecretDir = Join-Path $LockedDir "secret"
+$null = New-Item -ItemType Directory -Path $SecretDir
+$OnWindows = $env:OS -eq "Windows_NT"
+if ($OnWindows) { $null = & icacls $SecretDir /deny "$($env:USERNAME):(RD)" } else { & chmod 000 $SecretDir }
+$IsLocked = $false
+try { $null = [System.IO.Directory]::GetFileSystemEntries($SecretDir) } catch { $IsLocked = $true }
+if ($IsLocked) {
+    $LockedInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $LockedInfo.FileName = (Get-Process -Id $PID).Path
+    $LockedInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$AuditPs1`" -Target `"$LockedDir`" -Json"
+    $LockedInfo.UseShellExecute = $false
+    $LockedInfo.RedirectStandardError = $true
+    $LockedProc = [System.Diagnostics.Process]::Start($LockedInfo)
+    $LockedErr = $LockedProc.StandardError.ReadToEnd()
+    $LockedProc.WaitForExit()
+    Report-Assert "Unreadable directory: message on stderr and exit code 1" ($LockedProc.ExitCode -eq 1 -and $LockedErr -ne "") "exit=$($LockedProc.ExitCode) stderr=$LockedErr"
+} else {
+    Write-Host "  [SKIP] Permissions are not enforced here; skipping the unreadable directory case" -ForegroundColor Yellow
+}
+if ($OnWindows) { $null = & icacls $SecretDir /remove:d $env:USERNAME } else { & chmod 755 $SecretDir }
+Remove-Item $TempRoot -Recurse -Force
+
 Write-Host "`n[6/6] Testing Bash <-> PowerShell Cross-Platform Parity..." -ForegroundColor Cyan
 $BashExe = if (Get-Command bash -ErrorAction SilentlyContinue) {
     (Get-Command bash).Source
@@ -378,6 +488,10 @@ if ($BashExe) {
         $RiParity = Compare-Object (& $RecordKeys $RiJson) (& $RecordKeys $BashRi) -CaseSensitive
         $ExParity = Compare-Object (& $RecordKeys $ExJson) (& $RecordKeys $BashEx) -CaseSensitive
         Report-Assert "--respect-ignore and --exclude parity: identical JSON" ($RiJson.Count -gt 0 -and $ExJson.Count -gt 0 -and $null -eq $RiParity -and $null -eq $ExParity) "respect-ignore: $($RiParity | Out-String) exclude: $($ExParity | Out-String)"
+
+        $BashReg = (& $BashExe $BashAuditShPath --target ($RegressionDir -replace '\\', '/') --json 2>&1) | ConvertFrom-Json
+        $RegParity = Compare-Object (& $RecordKeys $RegJson) (& $RecordKeys @($BashReg)) -CaseSensitive
+        Report-Assert "Regression fixture parity: identical JSON" ($RegJson.Count -gt 0 -and $null -eq $RegParity) ($RegParity | Out-String)
     } catch {
         Report-Assert "Bash JSON output parsing" $false $_.Exception.Message
     }

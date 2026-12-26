@@ -1,0 +1,14 @@
+name: negative_fixture
+description: Clean fixture without violations
+version: 1.0.0+1
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  firebase_analytics: ^11.0.0
+  firebase_crashlytics: ^4.0.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0

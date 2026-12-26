@@ -217,7 +217,8 @@ class SecureVaultService {
   }
 
   static Future<void> wipeOnLogout() async {
-    await _storage.deleteAll();
+    // Not deleteAll(): it would also erase hive_encryption_key (section 4.1) and make the local boxes unreadable.
+    await _storage.delete(key: 'auth_access_token');
   }
 }
 ```

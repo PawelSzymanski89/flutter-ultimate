@@ -169,7 +169,7 @@ is_suppressed() {
   local target_line="$1"
   local trap="$2"
   if (( target_line > 1 )); then
-    local prev="${lines[$((target_line - 2))]}"
+    local prev="${raw_lines[$((target_line - 2))]}"
     if [[ "$prev" =~ //[[:space:]]*flutter-ultimate:ignore[[:space:]]+$trap ]]; then
       return 0
     fi
@@ -186,12 +186,77 @@ lint_ignored() {
   local n="$1" k
   [[ "$RESPECT_IGNORE" = true ]] || return 1
   [[ "$file_lint_ignored" = true ]] && return 0
-  (( n > 1 )) && [[ "${lines[$((n - 2))]}" =~ $re_lint_ignore ]] && return 0
+  (( n > 1 )) && [[ "${raw_lines[$((n - 2))]}" =~ $re_lint_ignore ]] && return 0
   for ((k=n-1; k<total_lines && k<n+19; k++)); do
-    [[ "${lines[$k]}" =~ $re_lint_ignore ]] && return 0
-    [[ "${lines[$k]}" =~ $re_stmt_end ]] && break
+    [[ "${raw_lines[$k]}" =~ $re_lint_ignore ]] && return 0
+    [[ "${raw_lines[$k]}" =~ $re_stmt_end ]] && break
   done
   return 1
+}
+
+# Splits "if (COND) REST" (first if on the line) into if_cond and if_rest; an unclosed condition runs to the line end.
+split_if() {
+  local text c ch pd=0
+  if_cond=""; if_rest=""
+  [[ "$1" =~ (^|[^A-Za-z0-9_])if[[:space:]]*\((.*)$ ]] || return 1
+  text="${BASH_REMATCH[2]}"
+  for ((c=0; c<${#text}; c++)); do
+    ch="${text:c:1}"
+    [[ "$ch" == "(" ]] && pd=$((pd + 1))
+    [[ "$ch" == ")" ]] && pd=$((pd - 1))
+    if (( pd < 0 )); then
+      if_rest="${text:c+1}"
+      break
+    fi
+  done
+  if_cond="${text:0:c}"
+}
+
+# implies_mounted COND true|false: does COND having that value prove that "mounted" is true?
+re_mounted='^([A-Za-z_$][A-Za-z0-9_$]*[?!]?\.)*mounted([[:space:]]*==[[:space:]]*true)?$'
+implies_mounted() {
+  local cond="$1" value="$2" op part c start pd
+  cond="${cond#"${cond%%[![:space:]]*}"}"
+  cond="${cond%"${cond##*[![:space:]]}"}"
+  for op in '||' '&&'; do
+    [[ "$cond" == *"$op"* ]] || continue
+    start=0; pd=0
+    # "a || b" being true (or "a && b" being false) proves it only when every part does; otherwise one part is enough
+    local every=false found=false result
+    if [[ "$op$value" == '||true' || "$op$value" == '&&false' ]]; then every=true; fi
+    result=$every
+    for ((c=0; c<=${#cond}; c++)); do
+      case "${cond:c:1}" in
+        '('|'['|'{') pd=$((pd + 1)) ;;
+        ')'|']'|'}') pd=$((pd - 1)) ;;
+      esac
+      if (( pd == 0 )) && [[ "${cond:c:2}" == "$op" ]] || { [[ "$found" = true ]] && (( c == ${#cond} )); }; then
+        found=true
+        part="${cond:start:c-start}"
+        start=$((c + 2))
+        if implies_mounted "$part" "$value"; then
+          [[ "$every" = false ]] && result=true
+        else
+          [[ "$every" = true ]] && result=false
+        fi
+        c=$((c + 1))
+      fi
+    done
+    if [[ "$found" = true ]]; then
+      [[ "$result" = true ]]
+      return
+    fi
+  done
+  if [[ "$cond" == '!'* ]]; then
+    [[ "$value" = true ]] && value=false || value=true
+    implies_mounted "${cond#!}" "$value"
+    return
+  fi
+  if [[ "$cond" == '('*')' ]]; then
+    implies_mounted "${cond:1:${#cond}-2}" "$value"
+    return
+  fi
+  [[ "$value" = true && "$cond" =~ $re_mounted ]]
 }
 
 # --- Disposal helpers (used by the W01/W03/W06/W14 pass; globals set per State class) ---
@@ -225,6 +290,49 @@ release_msg() { # var kind action where
   fi
 }
 
+# Dart source with comments and string contents removed; code inside ${...} stays. One output line per input line.
+strip_dart() {
+  LC_ALL=C awk '
+    BEGIN { sp = 0; quote[0] = "" }
+    {
+      out = ""; n = length($0); i = 1
+      while (i <= n) {
+        c = substr($0, i, 1)
+        if (in_comment) {
+          if (substr($0, i, 2) == "*/") { in_comment = 0; i += 2 } else i++
+        } else if (quote[sp] == "") {
+          if (substr($0, i, 2) == "//") break
+          if (substr($0, i, 2) == "/*") { in_comment = 1; i += 2; continue }
+          if (c == "\"" || c == "\047") {
+            q = (substr($0, i, 3) == (c c c)) ? (c c c) : c
+            raw = (substr($0, 1, i - 1) ~ /(^|[^A-Za-z0-9_$])r$/)
+            sp++; quote[sp] = q; is_raw[sp] = raw
+            out = out q; i += length(q); continue
+          }
+          out = out c; i++
+          if (sp > 0 && c == "{") braces[sp]++
+          if (sp > 0 && c == "}") { braces[sp]--; if (braces[sp] < 0) sp-- }
+        } else if (!is_raw[sp] && c == "\\") {
+          i += 2
+        } else if (!is_raw[sp] && substr($0, i, 2) == "${") {
+          sp++; quote[sp] = ""; braces[sp] = 0
+          out = out "${"; i += 2
+        } else if (substr($0, i, length(quote[sp])) == quote[sp]) {
+          out = out quote[sp]; i += length(quote[sp]); sp--
+        } else i++
+      }
+      if (length(quote[sp]) == 1) sp--
+      print out
+    }' "$1"
+}
+
+# find reports unreadable directories on stderr; a partial scan must not look like a clean one.
+# Byte order on the path (same prefix, so same order as the path relative to --target); matches the PowerShell scanner's ordinal sort.
+if ! dart_files=$(find "$TARGET_DIR" \( -name build -o -name .dart_tool -o -name .git \) -prune -o -type f -name "*.dart" -print | LC_ALL=C sort); then
+  echo "Error: could not read every directory under '$TARGET_PATH'" >&2
+  exit 1
+fi
+
 # 1. Scan Dart Files
 re_navigator='Navigator\.[A-Za-z_][A-Za-z0-9_]*(<[^>]*>)?[[:space:]]*\('
 while IFS= read -r file; do
@@ -242,12 +350,19 @@ while IFS= read -r file; do
   done
   [[ "$excluded" = true ]] && continue
 
-  lines=()
+  # raw_lines: the source as written, for the ignore comments; lines: code only, for every rule
+  raw_lines=()
   while IFS= read -r l || [[ -n "$l" ]]; do
-    lines+=("$l")
+    raw_lines+=("$l")
   done < "$file"
-  total_lines=${#lines[@]}
-  file_content=$(cat "$file")
+  total_lines=${#raw_lines[@]}
+  file_content=$(strip_dart "$file")
+  lines=()
+  while IFS= read -r l; do
+    lines+=("$l")
+  done <<< "$file_content"
+  # $(...) drops trailing blank lines
+  while (( ${#lines[@]} < total_lines )); do lines+=(""); done
   file_lint_ignored=false
   if [[ "$RESPECT_IGNORE" = true ]] && grep -qE "$re_lint_ignore_file" "$file"; then
     file_lint_ignored=true
@@ -353,13 +468,16 @@ while IFS= read -r file; do
       if [[ "$await_tail" =~ [^[:space:]] ]]; then
         scan_from=$i
       fi
+      # Depth of the block that holds the await, also when that block opens on the await line: "if (x) { await y(); }"
+      tail_open="${await_tail//[^{]/}"
+      tail_close="${await_tail//[^\}]/}"
+      block_depth=$await_depth
+      (( paren <= 0 )) && block_depth=$((depth_after[i] - ${#tail_open} + ${#tail_close}))
 
-      in_mounted_if=false
-      mounted_if_depth=0
+      safe_depth=-1   # code at this depth or deeper is protected by a guard in a nested block; -1 = none
       pending_neg_mounted_guard=false
       pending_neg_depth=0
-      guarded=false
-      min_before=$await_depth
+      min_before=$block_depth
 
       for ((j=scan_from; j<total_lines; j++)); do
         f_line="${lines[$j]}"
@@ -367,6 +485,7 @@ while IFS= read -r file; do
         f_line_num=$((j + 1))
         f_before=${depth_before[$j]}
         f_after=${depth_after[$j]}
+        (( j == i )) && f_before=$block_depth
 
         if (( f_before < body_depth )); then
           break
@@ -383,50 +502,51 @@ while IFS= read -r file; do
         else
           closed_depth=-1
         fi
-        if (( closed_depth > 0 && closed_depth <= await_depth && min_before >= closed_depth )); then
-          else_target=$((f_after - 1))
+        if (( closed_depth > 0 && closed_depth <= block_depth && min_before >= closed_depth )); then
+          # "} else { return; }" closes the branch on this line: nothing more to skip
+          (( f_after < closed_depth )) && continue
           for ((e=j+1; e<total_lines; e++)); do
-            if (( depth_after[e] <= else_target )); then
+            if (( depth_after[e] < closed_depth )); then
               j=$e
               break
             fi
           done
           continue
         fi
-        if (( f_before < min_before )) && ! [[ "$f_line" =~ ^[[:space:]]*$ ]]; then
-          min_before=$f_before
+        # "} else {" and "} catch (e) {" leave the previous block even though the depth is the same before and after
+        f_low=$f_before
+        [[ "$f_line" =~ ^[[:space:]]*\} ]] && f_low=$((f_before - 1))
+        if (( f_low < min_before )) && [[ "$f_line" =~ [^[:space:]] ]]; then
+          min_before=$f_low
         fi
-
-        if [[ "$in_mounted_if" = true ]] && (( f_before < mounted_if_depth )); then
-          in_mounted_if=false
-        fi
-        if [[ "$pending_neg_mounted_guard" = true ]] && (( f_before < pending_neg_depth )); then
+        (( f_low < safe_depth )) && safe_depth=-1
+        if [[ "$pending_neg_mounted_guard" = true ]] && (( f_low < pending_neg_depth )); then
           pending_neg_mounted_guard=false
         fi
 
-        # Early-exit guard on one line: if (!mounted) return;  /  if (!context.mounted) { return; }
-        if [[ "$f_line" =~ if[[:space:]]*\(.*![[:space:]]*(context\.)?mounted.*\)[[:space:]]*(\{[[:space:]]*)?(return|throw) ]]; then
-          guarded=true
-          break
-        fi
-
-        # Multi-line if (!mounted) { ... return; }
-        if [[ "$f_line" =~ if[[:space:]]*\(.*![[:space:]]*(context\.)?mounted.*\)[[:space:]]*\{ ]] && (( f_after > f_before )); then
-          pending_neg_mounted_guard=true
-          pending_neg_depth=$f_after
-        elif [[ "$pending_neg_mounted_guard" = true ]] && [[ "$f_line" =~ (^|[^A-Za-z0-9_])(return|throw)([^A-Za-z0-9_]|$) ]]; then
-          guarded=true
-          break
-        fi
-
-        # Positive guard: if (mounted) / if (x && context.mounted) on the same line, or as a block
+        # Early exit when not mounted: "if (!mounted) return;", "if (!context.mounted) { return; }" or a multi-line block.
+        # In a block that holds the await it covers everything after the await, in a nested block only that block.
+        guard_depth=-1
         line_guarded=false
-        if [[ "$f_line" =~ if[[:space:]]*\((.*[^A-Za-z0-9_.!])?(context\.)?mounted([^A-Za-z0-9_]|$) ]]; then
-          line_guarded=true
-          if (( f_after > f_before )); then
-            in_mounted_if=true
-            mounted_if_depth=$f_after
+        if [[ "$f_line" == *mounted* ]] && split_if "$f_line"; then
+          if implies_mounted "$if_cond" false; then
+            if [[ "$if_rest" =~ ^[[:space:]]*(\{[[:space:]]*)?(return|throw)([^A-Za-z0-9_]|$) ]]; then
+              guard_depth=$f_low
+            elif (( f_after > f_low )); then
+              pending_neg_mounted_guard=true
+              pending_neg_depth=$f_after
+            fi
+          elif implies_mounted "$if_cond" true; then
+            line_guarded=true
+            (( f_after > f_low && safe_depth < 0 )) && safe_depth=$f_after
           fi
+        elif [[ "$pending_neg_mounted_guard" = true ]] && [[ "$f_line" =~ (^|[^A-Za-z0-9_])(return|throw)([^A-Za-z0-9_]|$) ]]; then
+          guard_depth=$((pending_neg_depth - 1))
+        fi
+        if (( guard_depth >= 0 )); then
+          (( guard_depth <= min_before )) && break
+          (( safe_depth < 0 )) && safe_depth=$guard_depth
+          continue
         fi
 
         danger_op=""
@@ -442,11 +562,11 @@ while IFS= read -r file; do
           danger_op="context extension method"
         fi
 
-        if [[ -n "$danger_op" && "$guarded" = false && "$in_mounted_if" = false && "$line_guarded" = false ]]; then
+        if [[ -n "$danger_op" && "$line_guarded" = false ]] && (( safe_depth < 0 )); then
           if ! is_suppressed "$f_line_num" "K01" && ! lint_ignored "$f_line_num"; then
             add_finding "$file" "$f_line_num" "CRITICAL" "K01" "BuildContext ($danger_op) used after an await in the same function with no mounted guard in between (static heuristic: scans this function body only)."
+            break
           fi
-          break
         fi
 
         if (( f_after < body_depth )); then
@@ -532,7 +652,8 @@ while IFS= read -r file; do
   done
 
   # W01, W03, W06, W14: Disposal pairing checks scoped to State / ConsumerState classes & their dispose() methods
-  if [[ "$file_content" =~ class[[:space:]]+[A-Za-z0-9_]+[[:space:]]+extends[[:space:]]+(State|ConsumerState)\< ]]; then
+  re_state_class='class[[:space:]]+[A-Za-z0-9_]+[[:space:]]*(<[^{]*>)?[[:space:]]+extends[[:space:]]+(State|ConsumerState)<'
+  if [[ "$file_content" =~ $re_state_class ]]; then
     controllers=(
       "TextEditingController"
       "AnimationController"
@@ -548,11 +669,18 @@ while IFS= read -r file; do
 
     for ((s=0; s<total_lines; s++)); do
       s_line="${lines[$s]}"
-      if [[ "$s_line" =~ class[[:space:]]+([A-Za-z0-9_]+)[[:space:]]+extends[[:space:]]+(State|ConsumerState)\< ]]; then
+      [[ "$s_line" =~ (^|[^A-Za-z0-9_])class[[:space:]] ]] || continue
+      # The class header may wrap, so read it up to its "{"
+      class_header=""
+      for ((h=s; h<total_lines; h++)); do
+        class_header+="${lines[$h]} "
+        [[ "${lines[$h]}" =~ [\{\;] ]] && break
+      done
+      if [[ "$class_header" =~ $re_state_class ]]; then
         state_class_start=$s
         state_class_end=$((total_lines - 1))
         class_base=${depth_before[$s]}
-        for ((k=s+1; k<total_lines; k++)); do
+        for ((k=h+1; k<total_lines; k++)); do
           if (( depth_after[k] <= class_base )); then
             state_class_end=$k
             break
@@ -659,12 +787,7 @@ while IFS= read -r file; do
           fi
         done
 
-        # W21: SingleTickerProviderStateMixin vends exactly one Ticker. The class header may wrap, so read it up to its "{".
-        class_header=""
-        for ((h=state_class_start; h<=state_class_end; h++)); do
-          class_header+="${lines[$h]} "
-          [[ "${lines[$h]}" == *"{"* ]] && break
-        done
+        # W21: SingleTickerProviderStateMixin vends exactly one Ticker.
         if [[ "$class_header" =~ (^|[^A-Za-z0-9_])SingleTickerProviderStateMixin($|[^A-Za-z0-9_]) ]]; then
           vsync_lines=""
           vsync_count=0
@@ -757,8 +880,7 @@ while IFS= read -r file; do
     done
   fi
 
-# Byte order on the path (same prefix, so same order as the path relative to --target); matches the PowerShell scanner's ordinal sort.
-done < <(find "$TARGET_DIR" \( -name build -o -name .dart_tool -o -name .git \) -prune -o -type f -name "*.dart" -print 2>/dev/null | LC_ALL=C sort || true)
+done <<< "$dart_files"
 
 # 2. Check pubspec.yaml for Up-to-Date Linter Package
 PUBSPEC_PATH="$TARGET_DIR/pubspec.yaml"

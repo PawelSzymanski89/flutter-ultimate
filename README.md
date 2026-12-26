@@ -55,7 +55,9 @@ Five tenets, each backed by a reference manual. `SKILL.md` holds the workflow an
 
 Cross-cutting manuals: [motion-and-ui.md](references/motion-and-ui.md) (physics animations, slivers, Hero, design tokens), [production-stack.md](references/production-stack.md) (`go_router`, `flutter_bloc`, `flutter_secure_storage`, `hive`), the 1.5.0 diagnosis guides [impeller-and-gpu.md](references/impeller-and-gpu.md), [testing-and-reliability.md](references/testing-and-reliability.md) and [native-bridge-and-background.md](references/native-bridge-and-background.md), and [advanced-framework-patterns.md](references/advanced-framework-patterns.md): decision tables with trust labels (Rule / Default / Trade-off / Specialist) for `LayoutBuilder` vs `MediaQuery`, `AnimatedSwitcher` keys, Provider / BLoC selectors, keep-alive vs `PageStorageKey` vs restoration, `TickerMode`, `Future.wait`, `compute` vs `Isolate.run`, `InheritedModel` and `RawGestureDetector`.
 
-Every code change the skill makes in your project is signed with `// flutter-ultimate: <TRAP_ID> <what changed and why>` directly above it, so skill-driven edits are visible in the diff and can be reverted one by one. The separate `// flutter-ultimate:ignore <TRAP_ID> <reason>` comment silences the audit for one line.
+Every change that a skill rule causes in your project is signed with `// flutter-ultimate: <ID> <what changed and why>` directly above it (in the comment syntax of the file), so skill-driven edits are visible in the diff and can be reverted one by one. `<ID>` is a scanner rule ID, or `RULE` when none fits. Code you simply asked for gets no signature; changes in files that cannot carry a comment (JSON, ARB, generated or deleted files) are listed under `Unsigned changes` in the final message. Subagents started in a Flutter project get the same rules and sign their changes too.
+
+Type `flutter-ultimate off` as the whole prompt to turn the mode off for the current session (it stays off after compaction and resume), and `flutter-ultimate on` to turn it back on. Other sessions are not affected. The separate `// flutter-ultimate:ignore <TRAP_ID> <reason>` comment silences the audit for one line.
 
 ---
 
@@ -74,7 +76,7 @@ Both commands change no code unless you ask; applied fixes carry the `// flutter
 
 ## Installation
 
-**Requirements:** `node` on `PATH` for the SessionStart hook (without it the hook does nothing and the full mode is not injected). The statusline and the audit scripts need only Bash 3.2+ or PowerShell 5.1+.
+**Requirements:** `node` on `PATH` for the hooks (SessionStart, SubagentStart, UserPromptSubmit; without it they do nothing and the full mode is not injected). The statusline and the audit scripts need only Bash 3.2+ or PowerShell 5.1+.
 
 ### Mode A: Claude Code Plugin (Recommended)
 
@@ -93,7 +95,7 @@ claude plugin install flutter-ultimate --marketplace ./flutter-ultimate
 
 ### Mode B: Standalone Skill Installation
 
-Clone into an agent skills directory. This gives you `SKILL.md` and the `references/` only: the SessionStart hook, the `/flutter-ultimate:*` commands and the statusline need the plugin install from Mode A.
+Clone into an agent skills directory. This gives you `SKILL.md` and the `references/` only: the hooks (session mode, subagents, `flutter-ultimate off` / `on`), the `/flutter-ultimate:*` commands and the statusline need the plugin install from Mode A.
 
 ```bash
 # project-level
@@ -125,6 +127,8 @@ The statusline needs a stable path. A marketplace install lives in a versioned c
 }
 ```
 
+The badge only shows that a Flutter project was detected; it does not show whether the mode was turned off with `flutter-ultimate off`.
+
 The statusline needs no `node`. Claude Code accepts one statusLine command; to keep another statusline in front of the badge set `FLUTTER_ULTIMATE_STATUSLINE_CHAIN` to its script in the same command, e.g. `FLUTTER_ULTIMATE_STATUSLINE_CHAIN=~/.claude/my-statusline.sh bash ~/.claude/skills/flutter-ultimate/hooks/statusline.sh`.
 
 ---
@@ -135,7 +139,7 @@ The statusline needs no `node`. Claude Code accepts one statusLine command; to k
 
 ### Limitations
 
-- The scanners are text and brace-depth heuristics, **not** a Dart AST parser. Braces inside string literals, block comments and unusual formatting skew them.
+- The scanners are text and brace-depth heuristics, **not** a Dart AST parser. Comments and string contents are ignored; unusual formatting can skew them.
 - False positives and false negatives are possible. Every `K01` and `W*` message says what was and was not verified.
 - **K01** scans the function body that contains the `await` (nearest non-control-flow block opener), including code after the awaited expression on the same line (`if (await confirm()) { Navigator.pop(context); }`). The awaited statement's own argument list is skipped, so callbacks inside `await showDialog(...)` are not reported; only the `else` branch of the block that holds the `await` is skipped (an `else` of an `if` that starts after the `await` is scanned); an arrow closure `() async => await x` is not scanned. A guard placed before the `await` does not count. `setState` is matched only as `State.setState`, not `something.setState(...)`; any `Navigator.<method>(...)` call counts, with or without a type argument. Files under top-level `test/` and `integration_test/` are not scanned.
 - **K01 does not see**: context used in a `.then(...)` / `.catchError(...)` callback (no `await`), `context` passed as an argument to another function or helper after the `await` (`showError(context)`), context used in a method that the async function calls, and lookups other than the listed ones (`ScaffoldMessenger.maybeOf`, `Provider.of`, custom `of(context)`). Only the first unguarded use after each `await` is reported.

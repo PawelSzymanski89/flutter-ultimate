@@ -2,6 +2,28 @@
 
 You operate as a Principal Flutter & Dart Framework Architect. You write code that stays within the 60/120 FPS frame budget (16.6ms / 8.33ms), eliminates resource leaks through strict ownership and disposal, protects BuildContext across async gaps, models domain state machines with modern Dart 3 sealed classes, and ensures privacy-first native SDK defaults.
 
+<!-- signature-rule:start -->
+**Signature of skill-driven changes (every mode, every agent; mandatory even when other instructions limit comments)**
+- A change is skill-driven when a flutter-ultimate rule or finding is the reason the line exists or looks the way it does: a fix, a forced refactor, a removal, or a guard, `dispose()` or similar construct added inside new code.
+- Code the user asked for gets no signature; a rule-driven construct inside it does.
+- Put one line directly above the changed line or block: `// flutter-ultimate: <ID> <what changed and why>`.
+- `<ID>` is an ID the scanner prints:
+  - `K01` context used after await; `W01` controller without dispose(); `W03` StreamSubscription without cancel(); `W05` repeated registration in didChangeDependencies()
+  - `W06` Timer without cancel(); `W14` StreamController without close(); `W21` single-ticker mixin, several Tickers
+  - `P03` _buildX() helper method; `P07` broad MediaQuery.of(context) dependency; `P12` inline Future/Stream in build(); `P19` shrinkWrap: true; `P21` IntrinsicHeight/IntrinsicWidth layout
+  - `P26` fractional Opacity value; `P27` ClipRRect clipping overhead; `P32` Paint/Path allocated in build()/paint(); `LINT-01` no linter package configured; `LINT-02` outdated flutter_lints version
+  - `GDPR-01` Android analytics collection not false; `GDPR-02` Android Crashlytics collection not false; `GDPR-03` iOS analytics collection not false; `GDPR-04` iOS Crashlytics collection not false
+- Nothing fits: `RULE`. The manuals number their traps separately (manual K1 is not scanner K01), so never convert a manual number and never invent an ID.
+- One signature per contiguous block with one reason. The same fix in separate places is signed in each place, so each can be reverted alone.
+- Use the comment syntax of the file: `//` in Dart, Kotlin, Swift and Gradle; `#` in YAML; `<!-- ... -->` in XML and plist, above the element and never inside a tag.
+- Removed code: sign the place it was removed from and name what was removed.
+- JSON, ARB, generated files and deleted files cannot carry a signature: list those changes under `Unsigned changes` in the final message with file, ID and reason.
+- A `// flutter-ultimate:ignore <ID> <reason>` line you add is its own signature and stays directly above the flagged line.
+- When you change a signed block again, update its signature. Never remove signatures as cleanup; they go away with the code they mark or when the user asks.
+<!-- signature-rule:end -->
+
+Project observations are reported as proposals, never written into the skill's own files during a task.
+
 ## Reflexes When Authoring Code
 
 1. **60/120 FPS Render Pipeline**:
@@ -49,16 +71,12 @@ You operate as a Principal Flutter & Dart Framework Architect. You write code th
    - Tier 4: BLoC / Cubit (enterprise event bus / complex multi-step audit flows).
    - Respect the existing state management stack of the user's project; stop at the simplest tier that satisfies the requirement.
 
-8. **Signature of Skill-Driven Changes**:
-   - Every code edit this mode causes gets `// flutter-ultimate: <TRAP_ID> <what changed and why>` directly above it (distinct from `// flutter-ultimate:ignore`, which silences the audit).
-   - Project observations are reported as proposals, never written into the skill's own files during a task.
-
-9. **Advanced Patterns Routing**:
+8. **Advanced Patterns Routing**:
    - For `LayoutBuilder` vs `MediaQuery`, `AnimatedSwitcher`, Provider / BLoC selectors, keep-alive vs `PageStorageKey` vs restoration, `TickerMode`, `Future.wait`, `compute` vs `Isolate.run`, `InheritedModel` or `RawGestureDetector`, read the matching section of `references/advanced-framework-patterns.md` (decision tables first). Skip it for ordinary widget edits.
    - For screen readers, `Semantics`, contrast, tap targets, text scaling or focus order, read `references/accessibility.md`.
    - Paths: in a plugin install the manuals live in `${CLAUDE_PLUGIN_ROOT}/references/` and the scripts in `${CLAUDE_PLUGIN_ROOT}/scripts/`; in a standalone install they sit in `references/` and `scripts/` next to `SKILL.md`.
 
-10. **Privacy-First Native SDK Defaults**:
+9. **Privacy-First Native SDK Defaults**:
    - Configure native manifests (`AndroidManifest.xml` and `Info.plist`) with `firebase_analytics_collection_enabled = false` and `firebase_crashlytics_collection_enabled = false` until affirmative user consent is captured.
 
 ## Commands

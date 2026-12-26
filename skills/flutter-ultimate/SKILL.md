@@ -142,16 +142,26 @@ Activate this mode when designing a new feature, screen, or domain module prior 
 
 Activate this mode when authoring or refactoring Flutter widgets, business logic, or animation routines.
 
-### Step 0: Signature of Skill-Driven Changes
-Every edit to the user's code that this skill causes (a fix after review, a remediation after audit, a refactor forced by a rule) gets a comment directly above the changed line or block:
+<!-- signature-rule:start -->
+**Signature of skill-driven changes (every mode, every agent; mandatory even when other instructions limit comments)**
+- A change is skill-driven when a flutter-ultimate rule or finding is the reason the line exists or looks the way it does: a fix, a forced refactor, a removal, or a guard, `dispose()` or similar construct added inside new code.
+- Code the user asked for gets no signature; a rule-driven construct inside it does.
+- Put one line directly above the changed line or block: `// flutter-ultimate: <ID> <what changed and why>`.
+- `<ID>` is an ID the scanner prints:
+  - `K01` context used after await; `W01` controller without dispose(); `W03` StreamSubscription without cancel(); `W05` repeated registration in didChangeDependencies()
+  - `W06` Timer without cancel(); `W14` StreamController without close(); `W21` single-ticker mixin, several Tickers
+  - `P03` _buildX() helper method; `P07` broad MediaQuery.of(context) dependency; `P12` inline Future/Stream in build(); `P19` shrinkWrap: true; `P21` IntrinsicHeight/IntrinsicWidth layout
+  - `P26` fractional Opacity value; `P27` ClipRRect clipping overhead; `P32` Paint/Path allocated in build()/paint(); `LINT-01` no linter package configured; `LINT-02` outdated flutter_lints version
+  - `GDPR-01` Android analytics collection not false; `GDPR-02` Android Crashlytics collection not false; `GDPR-03` iOS analytics collection not false; `GDPR-04` iOS Crashlytics collection not false
+- Nothing fits: `RULE`. The manuals number their traps separately (manual K1 is not scanner K01), so never convert a manual number and never invent an ID.
+- One signature per contiguous block with one reason. The same fix in separate places is signed in each place, so each can be reverted alone.
+- Use the comment syntax of the file: `//` in Dart, Kotlin, Swift and Gradle; `#` in YAML; `<!-- ... -->` in XML and plist, above the element and never inside a tag.
+- Removed code: sign the place it was removed from and name what was removed.
+- JSON, ARB, generated files and deleted files cannot carry a signature: list those changes under `Unsigned changes` in the final message with file, ID and reason.
+- A `// flutter-ultimate:ignore <ID> <reason>` line you add is its own signature and stays directly above the flagged line.
+- When you change a signed block again, update its signature. Never remove signatures as cleanup; they go away with the code they mark or when the user asks.
+<!-- signature-rule:end -->
 
-```dart
-// flutter-ultimate: W03 cancel the subscription in dispose(); it retained the State after pop
-_sub?.cancel();
-```
-
-Format: `// flutter-ultimate: <TRAP_ID> <what changed and why>`. This is distinct from `// flutter-ultimate:ignore`, which silences the audit.
-The reader must be able to find every skill-driven change in the diff and revert it on its own.
 Observations about the user's project are reported as proposals in the final message, never written into `SKILL.md` or `references/` during the task.
 
 ### Step 1: Widget Construction Reflexes (60/120 FPS Pipeline)
@@ -265,9 +275,9 @@ Never rebuild the detectors with `grep` or by reading files; an imitation produc
 ### Step 4: Systematic Remediation Procedure
 1. Fix all **CRITICAL** memory leaks: add missing `dispose()` overrides for controllers, stream subscriptions, and listeners.
 2. Fix all **CRITICAL** context traps: add a mounted guard between the `await` and the later use of `State` or `BuildContext`; do not add guards where nothing after the `await` touches them.
-3. Fix all **HIGH** performance traps: extract large builder methods into separate `StatelessWidget` classes; insert `const` constructors; wrap isolated animations in `RepaintBoundary`.
-4. Sign every applied fix with `// flutter-ultimate: <TRAP_ID> <reason>` (see Construction Mode, Step 0).
-5. Re-run `scripts/audit-flutter.ps1` or `scripts/audit-flutter.sh` until exit code is 0.
+3. Fix only confirmed **HIGH** findings, performance ones after measuring them in DevTools: extract large builder methods into separate `StatelessWidget` classes; insert `const` constructors; wrap isolated animations in `RepaintBoundary`.
+4. Sign every applied fix as the signature rule in section 4 says.
+5. Re-run `scripts/audit-flutter.ps1` or `scripts/audit-flutter.sh` and check that the findings you fixed are gone. Exit code 0 is not the goal: never suppress findings or change code outside the task to reach it.
 
 ### Step 5: Dedicated Slash Commands (/flutter-ultimate:review & /flutter-ultimate:audit)
 Two slash commands ship with the plugin. Claude Code prefixes plugin commands with the plugin name, so they are invoked exactly as shown:
@@ -320,4 +330,5 @@ An engineering or audit task is complete ONLY when all applicable criteria pass:
 - [ ] **Battery & Lifecycle Wired**: Long-running timers or continuous updates pause when the app transitions to background via `AppLifecycleListener`.
 - [ ] **Privacy Defaults Intact**: Android and iOS manifests disable automatic tracking until user consent is captured.
 - [ ] **Linter Package Up-to-Date**: `pubspec.yaml` declares a current linter package (`flutter_lints` 5.x or newer, or `very_good_analysis`) in `dev_dependencies`.
-- [ ] **Static Audit Passes**: Executing `scripts/audit-flutter.ps1` or `scripts/audit-flutter.sh` with `--fail-on HIGH` / `-FailOn HIGH` exits with code 0.
+- [ ] **Changes Signed**: Every skill-driven change carries a signature or is listed under `Unsigned changes` in the final message.
+- [ ] **Static Audit Re-Run**: `scripts/audit-flutter.ps1` or `scripts/audit-flutter.sh` no longer reports the findings you fixed; the remaining ones are reported, not silenced (exit code 0 is not required).

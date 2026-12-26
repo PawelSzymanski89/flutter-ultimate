@@ -198,6 +198,61 @@ else
   report_assert "hooks/activate.js exists" 0 "Missing hooks/activate.js"
 fi
 
+# Signature rule: one block, identical in four files, listing exactly the IDs the scanner prints
+signature_block() { tr -d '\r' < "$1" | sed -n '/<!-- signature-rule:start -->/,/<!-- signature-rule:end -->/p'; }
+rule_block=$(signature_block "$SKILL_PATH")
+block_diff=""
+for f in hooks/mode.md commands/audit.md commands/review.md; do
+  [[ -n "$rule_block" && "$(signature_block "$PROJECT_ROOT/$f")" == "$rule_block" ]] || block_diff+="$f "
+done
+report_assert "Signature rule block is identical in SKILL.md, hooks/mode.md and both commands" $(( ${#block_diff} == 0 ? 1 : 0 )) "Missing or different: $block_diff"
+# shellcheck disable=SC2016
+rule_ids=$(printf '%s\n' "$rule_block" | { grep -oE '`[A-Z]+-?[0-9]+`' || true; } | tr -d '`' | LC_ALL=C sort)
+scanner_ids=$(grep -oE 'add_finding "[^"]+" "[^"]+" "[A-Z]+" "[A-Z0-9-]+"' "$PROJECT_ROOT/scripts/audit-flutter.sh" | sed -E 's/.*"([^"]+)"$/\1/' | LC_ALL=C sort -u)
+report_assert "Signature rule lists exactly the scanner's rule IDs" "$([[ -n "$rule_ids" && "$rule_ids" == "$scanner_ids" ]] && echo 1 || echo 0)" "Rule: ${rule_ids//$'\n'/ } Scanner: ${scanner_ids//$'\n'/ }"
+
+bad_yaml=$(awk 'FNR==1 {n=0} {sub(/\r$/, "")} /^---$/ {n++; next} n==1 && /^[A-Za-z-]+: [^"\047].*: / {print FILENAME ": " $0}' "$PROJECT_ROOT"/commands/*.md)
+report_assert "Command frontmatter values containing ': ' are quoted" $(( ${#bad_yaml} == 0 ? 1 : 0 )) "$bad_yaml"
+
+# Hook events: SubagentStart, UserPromptSubmit (off / on), per-session state, stdin edge cases
+export CLAUDE_CONFIG_DIR="$TMP_DIR/claude"
+run_hook() { # dir event stdin
+  (cd "$1" && printf '%s' "$3" | node "$HOOK_ACTIVATE" ${2:+"$2"} 2>&1) || echo "exit=$?"
+}
+is_empty() { report_assert "$1" $(( ${#2} == 0 ? 1 : 0 )) "Output: $2"; }
+is_mode() { report_assert "$1" "$([[ "$2" == "# FLUTTER ULTIMATE MODE ACTIVE"* && "$2" == *"$(tail -n 1 "$PROJECT_ROOT/hooks/mode.md" | tr -d '\r')"* ]] && echo 1 || echo 0)" "Output: ${2:0:200}"; }
+FL_DIR="$PROJECT_ROOT/test/fixtures/positive"
+S1='{"session_id":"s-1","source":"compact"}'
+S2='{"session_id":"s-2","source":"startup"}'
+
+sub_out=$(run_hook "$FL_DIR" SubagentStart "$S1")
+# shellcheck disable=SC2016
+sub_text=$(node -e 'const o = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hookSpecificOutput; if (o.hookEventName === "SubagentStart") process.stdout.write(o.additionalContext)' "$(as_file sub.json "$sub_out")" 2>&1 || true)
+is_mode "SubagentStart in a Flutter project returns the mode as additionalContext" "$sub_text"
+is_empty "SubagentStart outside a Flutter project prints nothing" "$(run_hook "$PROJECT_ROOT" SubagentStart "$S1")"
+start_out=$(run_hook "$FL_DIR" "" "$S1")
+# shellcheck disable=SC2016
+report_assert "Hook output has the real plugin path, not \${CLAUDE_PLUGIN_ROOT}" "$([[ "$start_out$sub_text" == *"/references/"* && "$start_out$sub_text" != *'${CLAUDE_PLUGIN_ROOT}'* ]] && echo 1 || echo 0)" ""
+is_empty "UserPromptSubmit ignores an ordinary prompt" "$(run_hook "$FL_DIR" UserPromptSubmit '{"session_id":"s-1","prompt":"turn flutter-ultimate off"}')"
+
+off_out=$(run_hook "$FL_DIR" UserPromptSubmit '{"session_id":"s-1","prompt":"  Flutter-Ultimate OFF\n"}')
+report_assert "'flutter-ultimate off' answers with one line" "$([[ "$off_out" == *"is off in this session"* && "$off_out" != *$'\n'* ]] && echo 1 || echo 0)" "Output: $off_out"
+is_empty "After off, SessionStart (compact) prints nothing" "$(run_hook "$FL_DIR" "" "$S1")"
+is_empty "After off, SubagentStart prints nothing" "$(run_hook "$FL_DIR" SubagentStart "$S1")"
+is_mode "After off, another session still gets the mode" "$(run_hook "$FL_DIR" "" "$S2")"
+is_mode "'flutter-ultimate on' prints the mode" "$(run_hook "$FL_DIR" UserPromptSubmit '{"session_id":"s-1","prompt":"flutter-ultimate on"}')"
+is_mode "After on, SessionStart prints the mode again" "$(run_hook "$FL_DIR" "" "$S1")"
+
+run_hook "$FL_DIR" UserPromptSubmit '{"session_id":"../evil","prompt":"flutter-ultimate off"}' > /dev/null
+report_assert "A session_id outside [A-Za-z0-9_-]+ writes no state" "$([[ ! -e "$CLAUDE_CONFIG_DIR/evil" ]] && echo 1 || echo 0)" ""
+is_mode "Empty stdin behaves as mode on" "$(run_hook "$FL_DIR" "" "")"
+is_mode "Invalid JSON on stdin behaves as mode on" "$(run_hook "$FL_DIR" "" "{oops")"
+is_mode "JSON null on stdin behaves as mode on" "$(run_hook "$FL_DIR" "" "null")"
+hang_start=$SECONDS
+hang_out=$(cd "$FL_DIR" && { node "$HOOK_ACTIVATE" < <(sleep 8 > /dev/null) 2>&1 || true; })
+is_mode "Hanging stdin behaves as mode on" "$hang_out"
+report_assert "Hanging stdin is cut off after about 1 s" $(( SECONDS - hang_start < 5 ? 1 : 0 )) "Took $((SECONDS - hang_start)) s"
+
 # 2. Test CLI Contract & Error Handling
 printf '\n%b[2/6] Testing CLI Contract & Error Handling...%b\n' "$CYAN" "$NC"
 AUDIT_SH="$PROJECT_ROOT/scripts/audit-flutter.sh"
@@ -430,6 +485,33 @@ is_sup_empty=0
 report_assert "Suppression fixture returns strict '[]' (not empty stdout)" "$is_sup_empty" "Output: $sup_output"
 
 # 6. Test Bash <-> PowerShell Cross-Platform Parity
+# Regression fixture: every file is one case; "// expect: <ID>" marks each line the scanner must report, and nothing else may be reported
+REG_DIR="$PROJECT_ROOT/test/fixtures/regressions"
+set +e
+reg_output=$("$AUDIT_SH" --target "$REG_DIR" --json 2>&1)
+set -e
+reg_actual=$(printf '%s\n' "$reg_output" | sed -nE 's/.*"trapId":"([^"]+)","file":"([^"]+)","line":([0-9]+).*/\2:\3:\1/p')
+for f in "$REG_DIR"/lib/*.dart; do
+  rel="lib/${f##*/}"
+  want=$(grep -noE '// expect: [A-Z0-9]+' "$f" | sed -E "s#^([0-9]+):// expect: #$rel:\\1:#" | LC_ALL=C sort || true)
+  got=$(printf '%s\n' "$reg_actual" | { grep -F "$rel:" || true; } | LC_ALL=C sort)
+  report_assert "Regression fixture ${f##*/}: exactly the marked lines are reported" "$([[ "$want" == "$got" ]] && echo 1 || echo 0)" "Expected: ${want//$'\n'/ } Got: ${got//$'\n'/ }"
+done
+
+LOCKED_DIR="$TMP_DIR/locked"
+mkdir -p "$LOCKED_DIR/lib/secret"
+chmod 000 "$LOCKED_DIR/lib/secret"
+if ls "$LOCKED_DIR/lib/secret" >/dev/null 2>&1; then
+  printf '  %b[SKIP]%b Permissions are not enforced here (root or Windows); skipping the unreadable directory case\n' "$YELLOW" "$NC"
+else
+  set +e
+  locked_err=$("$AUDIT_SH" --target "$LOCKED_DIR" --json 2>&1 >/dev/null)
+  locked_exit=$?
+  set -e
+  report_assert "Unreadable directory: message on stderr and exit code 1" $(( locked_exit == 1 && ${#locked_err} > 0 ? 1 : 0 )) "exit=$locked_exit stderr=$locked_err"
+fi
+chmod 755 "$LOCKED_DIR/lib/secret"
+
 printf '\n%b[6/6] Testing Bash <-> PowerShell Cross-Platform Parity...%b\n' "$CYAN" "$NC"
 PWSH_CMD=""
 if command -v pwsh >/dev/null 2>&1; then
@@ -569,6 +651,17 @@ if [[ -n "$PWSH_CMD" ]]; then
   diff_flags2_exit=$?
   set -e
   report_assert "--respect-ignore and --exclude parity: identical JSON; -Exclude with an empty pattern exits with code 2" $(( diff_flags2_exit == 0 && ps_ex_empty_exit == 2 ? 1 : 0 )) "$diff_flags2 exit=$ps_ex_empty_exit"
+
+  set +e
+  ps_reg=$("$PWSH_CMD" -NoProfile -ExecutionPolicy Bypass -File "$AUDIT_PS1" -Target "$REG_DIR" -Json 2>&1)
+  # shellcheck disable=SC2016
+  diff_reg=$(node -e '
+    const recs = p => JSON.parse(require("fs").readFileSync(p, "utf8")).map(r => JSON.stringify([r.severity, r.trapId, String(r.file).replace(/\\/g, "/"), Number(r.line), r.message])).sort().join("\n");
+    if (recs(process.argv[1]) !== recs(process.argv[2])) { console.error("Regression fixture JSON differs"); process.exit(1); }
+  ' "$(as_file reg.json "$reg_output")" "$(as_file ps_reg.json "$ps_reg")" 2>&1)
+  diff_reg_exit=$?
+  set -e
+  report_assert "Regression fixture parity: identical JSON" $(( diff_reg_exit == 0 ? 1 : 0 )) "$diff_reg"
 else
   if [[ "${FU_REQUIRE_PWSH:-}" == "1" ]]; then
     report_assert "PowerShell available for the parity assertions (FU_REQUIRE_PWSH=1)" 0 "Neither pwsh nor powershell.exe found on PATH"

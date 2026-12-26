@@ -5,7 +5,7 @@
 # ==============================================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.10.0"
+SCRIPT_VERSION="1.11.0"
 
 # usage [code]: --help prints to stdout and exits 0; CLI errors print to stderr and exit 2.
 usage() {

@@ -237,7 +237,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: audit
-        uses: PawelSzymanski89/flutter-ultimate@v1.10.0
+        uses: PawelSzymanski89/flutter-ultimate@v1.11.0
         with:
           target: .                  # app/ in a monorepo, together with uri-prefix: app
           fail-on: CRITICAL
@@ -374,6 +374,17 @@ Long term
 ---
 
 ## Changelog
+
+### v1.11.0 (2026-12-27)
+
+- **Signatures**: one signature rule, identical in `SKILL.md`, `hooks/mode.md` and both commands. Only changes caused by a skill rule are signed, with a scanner rule ID or `RULE`; changes in files that cannot carry a comment are listed under `Unsigned changes`.
+- **Subagents**: a `SubagentStart` hook gives subagents in a Flutter project the same rules, so they sign their changes too.
+- **On / off**: `flutter-ultimate off` and `flutter-ultimate on` as the whole prompt switch the mode for the current session; the state is kept per session. The hooks now print the real plugin path instead of `${CLAUDE_PLUGIN_ROOT}`.
+- **K01**: `if (x || mounted)` and `if (!mounted && x) return` no longer count as guards, a guard in a nested block covers only that block, an ignore comment silences one line only, code after `} else { return; }` is scanned, and any name before `.mounted` is accepted.
+- **W rules**: `State` classes with type parameters or with `extends` on the next line are scanned.
+- **Scanner input**: comments and string contents no longer affect findings. The Bash scanner exits `1` with a message when a directory cannot be read; it is about 20% slower than 1.10.0 (73 s against 60 s on Flutter's `material` sources).
+- **Manuals**: `wipeOnLogout()` no longer deletes the Hive encryption key, the `OrderStatus` pattern matching example compiles, and `SKILL.md` asks to fix confirmed findings instead of reaching exit code 0.
+- **Tests**: `test/fixtures/regressions` marks every expected finding in the source; both suites also cover the hooks and the signature rule.
 
 ### v1.10.0 (2026-11-20)
 - **New flags**: `--respect-ignore` (`-RespectIgnore`, off by default) leaves out `K01` where the code carries the analyzer's `// ignore: use_build_context_synchronously` (alone or in a comma-separated list) on the line above the reported line, at the end of that line or on any line of the same statement (up to the first line ending in `;`, at most 20 lines), or `// ignore_for_file:` with that lint. No other rule is mapped. `--exclude <glob[,glob...]>` (`-Exclude`) skips Dart files whose path relative to `--target` matches (`*` any characters including `/`, `?` one character); an empty pattern exits `2`.

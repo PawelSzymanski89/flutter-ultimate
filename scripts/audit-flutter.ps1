@@ -49,7 +49,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "1.10.0"
+$ScriptVersion = "1.11.0"
 $KnownRules = @("K01","W01","W03","W05","W06","W14","W21","P03","P07","P12","P19","P21","P26","P27","P32","LINT-01","LINT-02","GDPR-01","GDPR-02","GDPR-03","GDPR-04")
 if (@("CRITICAL","HIGH","MEDIUM","LOW") -notcontains $FailOn) {
     [Console]::Error.WriteLine("Error: -FailOn requires one of CRITICAL, HIGH, MEDIUM, LOW")
